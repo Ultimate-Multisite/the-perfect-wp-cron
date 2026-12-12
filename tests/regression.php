@@ -612,6 +612,13 @@ namespace {
         $reflection->setValue($object, $value);
     }
 
+    function set_private_static_property(string $class, string $property, mixed $value): void
+    {
+        $reflection = new ReflectionProperty($class, $property);
+        $reflection->setAccessible(true);
+        $reflection->setValue(null, $value);
+    }
+
     function invoke_private(object $object, string $method, array $args = [])
     {
         $reflection = new ReflectionMethod($object, $method);
@@ -1140,7 +1147,9 @@ namespace {
     assert_true(
         str_contains($scan_script, 'qw_scan_full_network_jobs($scheduling_horizon, $scan_timeout)')
             && str_contains($scan_script, 'qw_scan_registry_jobs([')
-            && str_contains($scan_script, '$deadline = time() + $scheduling_horizon;'),
+            && str_contains($scan_script, '$deadline = time() + $scheduling_horizon;')
+            && str_contains($scan_script, "'date_compare' => '<='")
+            && str_contains($scan_script, "'date'         => new \DateTime('@' . $deadline)"),
         'The scanner subprocess must enumerate the full network and reject jobs beyond the scheduling horizon'
     );
     assert_true(
@@ -1430,6 +1439,8 @@ namespace {
         $switched_cron_payload->site_url,
         'WP-Cron factory payloads must preserve the canonical switched-site bootstrap URL'
     );
+    set_private_static_property(Job_Payload::class, 'site_url_cache', []);
+    set_private_static_property(Job_Payload::class, 'domain_mapping_table_cache', []);
     $GLOBALS['test_mapping_table_exists'] = true;
     $GLOBALS['test_mapping_row'] = (object) [
         'domain' => 'translate.example.test',
@@ -1447,6 +1458,7 @@ namespace {
         'Payload URL must prefer a uniquely owned active domain mapping'
     );
 
+    set_private_static_property(Job_Payload::class, 'site_url_cache', []);
     $GLOBALS['test_mapping_row'] = null;
     $GLOBALS['test_canonical_mapping_conflicts'] = 1;
     $unroutable_payload = new Job_Payload([

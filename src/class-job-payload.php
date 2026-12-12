@@ -6,6 +6,9 @@ class Job_Payload
 {
     private const ISOLATED_SITE_FACTOR = 4294967296;
 
+    private static array $site_url_cache = [];
+    private static array $domain_mapping_table_cache = [];
+
     public int $site_id;
     public int $isolated_network_id;
     public int $local_site_id;
@@ -238,13 +241,23 @@ class Job_Payload
      */
     private static function current_site_url(): string
     {
+        $site_id = get_current_blog_id();
+        if (array_key_exists($site_id, self::$site_url_cache)) {
+            return self::$site_url_cache[$site_id];
+        }
+
+        return self::$site_url_cache[$site_id] = self::resolve_current_site_url($site_id);
+    }
+
+    private static function resolve_current_site_url(int $site_id): string
+    {
         $site_url = get_site_url();
 
         if (!function_exists('ms_is_switched') || !ms_is_switched() || !function_exists('get_site')) {
             return $site_url;
         }
 
-        $site = get_site(get_current_blog_id());
+        $site = get_site($site_id);
         if (!$site || empty($site->domain)) {
             return $site_url;
         }
@@ -261,7 +274,6 @@ class Job_Payload
             $path = '/' . $path;
         }
 
-        $site_id = get_current_blog_id();
         $mapped_url = self::current_mapped_site_url($site_id, $path, $scheme === 'https');
         if ($mapped_url !== '') {
             return $mapped_url;
@@ -286,8 +298,7 @@ class Job_Payload
             return '';
         }
 
-        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
-        if ($found !== $table) {
+        if (!self::domain_mapping_table_exists($table)) {
             return '';
         }
 
@@ -322,8 +333,7 @@ class Job_Payload
             return false;
         }
 
-        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
-        if ($found !== $table) {
+        if (!self::domain_mapping_table_exists($table)) {
             return false;
         }
 
@@ -336,5 +346,20 @@ class Job_Payload
         ));
 
         return (int) $conflicts > 0;
+    }
+
+    /**
+     * Cache the mapping table probe for the life of this scanner process.
+     */
+    private static function domain_mapping_table_exists(string $table): bool
+    {
+        global $wpdb;
+
+        if (!array_key_exists($table, self::$domain_mapping_table_cache)) {
+            $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+            self::$domain_mapping_table_cache[$table] = $found === $table;
+        }
+
+        return self::$domain_mapping_table_cache[$table];
     }
 }

@@ -402,8 +402,10 @@ function qw_scan_current_site_jobs(int $scheduling_horizon): array
     if (function_exists('as_get_scheduled_actions') && qw_scan_action_scheduler_tables_exist()) {
         try {
             $actions = as_get_scheduled_actions([
-                'status'   => \ActionScheduler_Store::STATUS_PENDING,
-                'per_page' => 500,
+                'status'       => \ActionScheduler_Store::STATUS_PENDING,
+                'date'         => new \DateTime('@' . $deadline),
+                'date_compare' => '<=',
+                'per_page'     => 500,
             ]);
             foreach ($actions as $action_id => $action) {
                 $action_payload = Job_Payload::from_as_action($action_id);
