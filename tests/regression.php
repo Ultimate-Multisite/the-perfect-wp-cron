@@ -1149,7 +1149,7 @@ namespace {
             && str_contains($scan_script, 'qw_scan_registry_jobs([')
             && str_contains($scan_script, '$deadline = time() + $scheduling_horizon;')
             && str_contains($scan_script, "'date_compare' => '<='")
-            && str_contains($scan_script, "'date'         => new \DateTime('@' . $deadline)"),
+            && str_contains($scan_script, "'date'         => new \DateTime('@' . \$deadline)"),
         'The scanner subprocess must enumerate the full network and reject jobs beyond the scheduling horizon'
     );
     assert_true(
