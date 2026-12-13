@@ -13,6 +13,7 @@ class Job_Payload
      * that changed after the first rescan.
      */
     private static bool $lookup_cache_enabled = false;
+    private static bool $lookup_probe_failed = false;
     private static array $site_url_cache = [];
     private static array $domain_mapping_table_cache = [];
 
@@ -265,11 +266,22 @@ class Job_Payload
         if (!self::$lookup_cache_enabled) {
             return self::resolve_current_site_url($site_id);
         }
-        if (array_key_exists($site_id, self::$site_url_cache)) {
-            return self::$site_url_cache[$site_id];
+        // The resolved URL depends on the blog and on whether it is reached
+        // through a switch, so both belong in the key.
+        $key = $site_id . (function_exists('ms_is_switched') && ms_is_switched() ? ':switched' : ':direct');
+        if (array_key_exists($key, self::$site_url_cache)) {
+            return self::$site_url_cache[$key];
         }
 
-        return self::$site_url_cache[$site_id] = self::resolve_current_site_url($site_id);
+        self::$lookup_probe_failed = false;
+        $url = self::resolve_current_site_url($site_id);
+        // A failed probe can make a conflicting domain look routable; retry it
+        // on the next payload rather than keeping that answer.
+        if (!self::$lookup_probe_failed) {
+            self::$site_url_cache[$key] = $url;
+        }
+
+        return $url;
     }
 
     private static function resolve_current_site_url(int $site_id): string
@@ -384,6 +396,11 @@ class Job_Payload
 
         $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
         $exists = $found === $table;
+        if (!$exists && !empty($wpdb->last_error)) {
+            // A failed query returns null like a missing table; never cache it as absence.
+            self::$lookup_probe_failed = true;
+            return false;
+        }
         if (self::$lookup_cache_enabled) {
             self::$domain_mapping_table_cache[$table] = $exists;
         }

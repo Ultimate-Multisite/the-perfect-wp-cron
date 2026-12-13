@@ -287,6 +287,7 @@ namespace {
     {
         public string $prefix = 'wp_';
         public string $base_prefix = 'wp_';
+        public string $last_error = '';
         public array $queries = [];
         public array $query_results = [];
         public array $cron_site_locks = [];
@@ -1482,7 +1483,38 @@ namespace {
         $second_cached_payload->site_url,
         'A scanner-enabled lookup cache must resolve each blog route once per process'
     );
+    // The same blog resolves differently when reached directly or through a switch.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_row'] = null;
+    $GLOBALS['test_canonical_mapping_conflicts'] = 0;
+    $GLOBALS['test_ms_switched'] = false;
+    $direct_payload = new Job_Payload(['hook' => 'direct_site_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['test_ms_switched'] = true;
+    $switched_again = new Job_Payload(['hook' => 'switched_again_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://translate.internal.test/translations/',
+        $switched_again->site_url,
+        'A direct lookup of a blog must not be served to a later lookup of the same blog through a switch'
+    );
+    assert_true($direct_payload->site_url !== $switched_again->site_url, 'Direct and switched routes are cached separately');
+
+    // A failed probe must not be remembered as a missing table or a settled route.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_table_exists'] = false;
+    $GLOBALS['wpdb']->last_error = 'MySQL server has gone away';
+    $failed_probe_payload = new Job_Payload(['hook' => 'failed_probe_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['wpdb']->last_error = '';
+    $GLOBALS['test_mapping_table_exists'] = true;
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'recovered.example.test', 'secure' => '1'];
+    $recovered_payload = new Job_Payload(['hook' => 'recovered_probe_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://recovered.example.test/translations/',
+        $recovered_payload->site_url,
+        'A failed mapping-table probe must be retried instead of cached as an absent table'
+    );
+    $GLOBALS['test_mapping_row'] = null;
     set_private_static_property(Job_Payload::class, 'lookup_cache_enabled', false);
+    set_private_static_property(Job_Payload::class, 'lookup_probe_failed', false);
 
     set_private_static_property(Job_Payload::class, 'site_url_cache', []);
     $GLOBALS['test_mapping_row'] = null;
