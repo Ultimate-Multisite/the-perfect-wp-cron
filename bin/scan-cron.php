@@ -91,6 +91,9 @@ define('QUEUE_WORKER_RUNNING', true);
 
 require_once $wp_load;
 
+// This process lives for one scan, so site routing cannot change underneath it.
+Job_Payload::enable_lookup_cache();
+
 $scheduling_horizon = max(1, (int) ($payload['scheduling_horizon'] ?? Config::scheduling_horizon()));
 $scan_timeout = max(1, (int) ($payload['scan_timeout'] ?? Config::scan_timeout()));
 $payloads = [];
@@ -240,7 +243,20 @@ function qw_scan_full_network_jobs(int $scheduling_horizon, int $scan_timeout): 
         ? get_sites(['number' => 0, 'fields' => 'ids', 'network_id' => $current_network_id])
         : [$initial_blog_id];
 
+    $scanned_sites = 0;
     foreach ($site_ids as $site_id) {
+        // Return what was found instead of nothing: the scheduler only needs
+        // to know that work is due, and the woken worker rescans every site.
+        if (time() >= $deadline) {
+            fwrite(STDERR, sprintf(
+                "Scan budget exhausted after %d of %d sites; returning partial results.\n",
+                $scanned_sites,
+                count($site_ids)
+            ));
+            break;
+        }
+        $scanned_sites++;
+
         $site_id = (int) $site_id;
         if (isset($sovereign_sites[$site_id])) {
             continue;
@@ -625,13 +641,33 @@ function qw_scan_registry_jobs(array $payload, string $description, int $scan_ti
 function qw_scan_action_scheduler_tables_exist(): bool
 {
     global $wpdb;
+    // SHOW TABLES lists the whole schema, so on a network with thousands of
+    // tables each probe costs milliseconds. List every Action Scheduler table
+    // once per database for this scan, then probe only names it did not show.
+    static $known_tables = [];
+
+    $database = (string) ($wpdb->dbname ?? '');
+    if (!isset($known_tables[$database])) {
+        $known_tables[$database] = [];
+        $tables = $wpdb->get_col($wpdb->prepare(
+            'SHOW TABLES LIKE %s',
+            '%' . $wpdb->esc_like('actionscheduler_') . '%'
+        ));
+        foreach ((array) $tables as $listed_table) {
+            $known_tables[$database][(string) $listed_table] = true;
+        }
+    }
 
     foreach (['actions', 'groups'] as $suffix) {
         $table = $wpdb->prefix . 'actionscheduler_' . $suffix;
+        if (isset($known_tables[$database][$table])) {
+            continue;
+        }
         $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
         if ($found !== $table) {
             return false;
         }
+        $known_tables[$database][$table] = true;
     }
 
     return true;

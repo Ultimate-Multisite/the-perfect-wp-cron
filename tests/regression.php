@@ -1153,6 +1153,12 @@ namespace {
         'The scanner subprocess must enumerate the full network and reject jobs beyond the scheduling horizon'
     );
     assert_true(
+        str_contains($scan_script, 'Job_Payload::enable_lookup_cache();')
+            && str_contains($scan_script, 'returning partial results')
+            && str_contains($scan_script, "'%' . \$wpdb->esc_like('actionscheduler_') . '%'"),
+        'The scanner must cache routing lookups, batch Action Scheduler table probes and stop at its deadline'
+    );
+    assert_true(
         str_contains($scan_script, "'network_id' => \$current_network_id")
             && str_contains($scan_script, "get_networks(['number' => 0, 'fields' => 'ids'])")
             && str_contains($scan_script, "'shared_network_id' => \$network_id")
@@ -1457,6 +1463,26 @@ namespace {
         $mapped_payload->site_url,
         'Payload URL must prefer a uniquely owned active domain mapping'
     );
+
+    // The resident worker never enables the cache, so a mapping change made
+    // while it runs reaches the next payload for the same blog.
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'renamed.example.test', 'secure' => '1'];
+    $remapped_payload = new Job_Payload(['hook' => 'remapped_site_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://renamed.example.test/translations/',
+        $remapped_payload->site_url,
+        'Without an enabled lookup cache a changed domain mapping must apply immediately'
+    );
+    Job_Payload::enable_lookup_cache();
+    $first_cached_payload = new Job_Payload(['hook' => 'cached_site_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'translate.example.test', 'secure' => '1'];
+    $second_cached_payload = new Job_Payload(['hook' => 'cached_site_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        $first_cached_payload->site_url,
+        $second_cached_payload->site_url,
+        'A scanner-enabled lookup cache must resolve each blog route once per process'
+    );
+    set_private_static_property(Job_Payload::class, 'lookup_cache_enabled', false);
 
     set_private_static_property(Job_Payload::class, 'site_url_cache', []);
     $GLOBALS['test_mapping_row'] = null;

@@ -6,6 +6,13 @@ class Job_Payload
 {
     private const ISOLATED_SITE_FACTOR = 4294967296;
 
+    /**
+     * Site routing lookups are cached only in short-lived scanner processes.
+     * The resident worker rescans in-process for up to its uptime limit, so a
+     * process-lifetime cache there would keep routing jobs to a domain mapping
+     * that changed after the first rescan.
+     */
+    private static bool $lookup_cache_enabled = false;
     private static array $site_url_cache = [];
     private static array $domain_mapping_table_cache = [];
 
@@ -239,9 +246,25 @@ class Job_Payload
      * runs. Prefer a uniquely owned active domain mapping. Fall back to the
      * wp_blogs domain only when another blog has not claimed it.
      */
+    /**
+     * Cache site routing lookups for the rest of this process.
+     *
+     * Call only from a process whose lifetime is one scan (bin/scan-cron.php),
+     * never from the resident worker.
+     */
+    public static function enable_lookup_cache(): void
+    {
+        self::$lookup_cache_enabled = true;
+        self::$site_url_cache = [];
+        self::$domain_mapping_table_cache = [];
+    }
+
     private static function current_site_url(): string
     {
         $site_id = get_current_blog_id();
+        if (!self::$lookup_cache_enabled) {
+            return self::resolve_current_site_url($site_id);
+        }
         if (array_key_exists($site_id, self::$site_url_cache)) {
             return self::$site_url_cache[$site_id];
         }
@@ -349,17 +372,22 @@ class Job_Payload
     }
 
     /**
-     * Cache the mapping table probe for the life of this scanner process.
+     * Probe the mapping table, caching the answer once a scanner enabled it.
      */
     private static function domain_mapping_table_exists(string $table): bool
     {
         global $wpdb;
 
-        if (!array_key_exists($table, self::$domain_mapping_table_cache)) {
-            $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
-            self::$domain_mapping_table_cache[$table] = $found === $table;
+        if (self::$lookup_cache_enabled && array_key_exists($table, self::$domain_mapping_table_cache)) {
+            return self::$domain_mapping_table_cache[$table];
         }
 
-        return self::$domain_mapping_table_cache[$table];
+        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+        $exists = $found === $table;
+        if (self::$lookup_cache_enabled) {
+            self::$domain_mapping_table_cache[$table] = $exists;
+        }
+
+        return $exists;
     }
 }
