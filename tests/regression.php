@@ -287,6 +287,7 @@ namespace {
     {
         public string $prefix = 'wp_';
         public string $base_prefix = 'wp_';
+        public string $last_error = '';
         public array $queries = [];
         public array $query_results = [];
         public array $cron_site_locks = [];
@@ -610,6 +611,13 @@ namespace {
         $reflection = new ReflectionProperty($object, $property);
         $reflection->setAccessible(true);
         $reflection->setValue($object, $value);
+    }
+
+    function set_private_static_property(string $class, string $property, mixed $value): void
+    {
+        $reflection = new ReflectionProperty($class, $property);
+        $reflection->setAccessible(true);
+        $reflection->setValue(null, $value);
     }
 
     function invoke_private(object $object, string $method, array $args = [])
@@ -1140,8 +1148,16 @@ namespace {
     assert_true(
         str_contains($scan_script, 'qw_scan_full_network_jobs($scheduling_horizon, $scan_timeout)')
             && str_contains($scan_script, 'qw_scan_registry_jobs([')
-            && str_contains($scan_script, '$deadline = time() + $scheduling_horizon;'),
+            && str_contains($scan_script, '$deadline = time() + $scheduling_horizon;')
+            && str_contains($scan_script, "'date_compare' => '<='")
+            && str_contains($scan_script, "'date'         => new \DateTime('@' . \$deadline)"),
         'The scanner subprocess must enumerate the full network and reject jobs beyond the scheduling horizon'
+    );
+    assert_true(
+        str_contains($scan_script, 'Job_Payload::enable_lookup_cache();')
+            && str_contains($scan_script, 'returning partial results')
+            && str_contains($scan_script, "'%' . \$wpdb->esc_like('actionscheduler_') . '%'"),
+        'The scanner must cache routing lookups, batch Action Scheduler table probes and stop at its deadline'
     );
     assert_true(
         str_contains($scan_script, "'network_id' => \$current_network_id")
@@ -1430,6 +1446,8 @@ namespace {
         $switched_cron_payload->site_url,
         'WP-Cron factory payloads must preserve the canonical switched-site bootstrap URL'
     );
+    set_private_static_property(Job_Payload::class, 'site_url_cache', []);
+    set_private_static_property(Job_Payload::class, 'domain_mapping_table_cache', []);
     $GLOBALS['test_mapping_table_exists'] = true;
     $GLOBALS['test_mapping_row'] = (object) [
         'domain' => 'translate.example.test',
@@ -1447,6 +1465,71 @@ namespace {
         'Payload URL must prefer a uniquely owned active domain mapping'
     );
 
+    // The resident worker never enables the cache, so a mapping change made
+    // while it runs reaches the next payload for the same blog.
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'renamed.example.test', 'secure' => '1'];
+    $remapped_payload = new Job_Payload(['hook' => 'remapped_site_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://renamed.example.test/translations/',
+        $remapped_payload->site_url,
+        'Without an enabled lookup cache a changed domain mapping must apply immediately'
+    );
+    Job_Payload::enable_lookup_cache();
+    $first_cached_payload = new Job_Payload(['hook' => 'cached_site_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'translate.example.test', 'secure' => '1'];
+    $second_cached_payload = new Job_Payload(['hook' => 'cached_site_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        $first_cached_payload->site_url,
+        $second_cached_payload->site_url,
+        'A scanner-enabled lookup cache must resolve each blog route once per process'
+    );
+    // The same blog resolves differently when reached directly or through a switch.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_row'] = null;
+    $GLOBALS['test_canonical_mapping_conflicts'] = 0;
+    $GLOBALS['test_ms_switched'] = false;
+    $direct_payload = new Job_Payload(['hook' => 'direct_site_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['test_ms_switched'] = true;
+    $switched_again = new Job_Payload(['hook' => 'switched_again_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://translate.internal.test/translations/',
+        $switched_again->site_url,
+        'A direct lookup of a blog must not be served to a later lookup of the same blog through a switch'
+    );
+    assert_true($direct_payload->site_url !== $switched_again->site_url, 'Direct and switched routes are cached separately');
+
+    // A failed probe must not be remembered as a missing table or a settled route.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_table_exists'] = false;
+    $GLOBALS['wpdb']->last_error = 'MySQL server has gone away';
+    $failed_probe_payload = new Job_Payload(['hook' => 'failed_probe_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['wpdb']->last_error = '';
+    $GLOBALS['test_mapping_table_exists'] = true;
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'recovered.example.test', 'secure' => '1'];
+    $recovered_payload = new Job_Payload(['hook' => 'recovered_probe_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://recovered.example.test/translations/',
+        $recovered_payload->site_url,
+        'A failed mapping-table probe must be retried instead of cached as an absent table'
+    );
+    // A failed mapping SELECT behaves the same: no cached empty or fallback URL.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_row'] = null;
+    $GLOBALS['wpdb']->last_error = 'Lost connection to MySQL server during query';
+    $failed_select_payload = new Job_Payload(['hook' => 'failed_select_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['wpdb']->last_error = '';
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'reselected.example.test', 'secure' => '1'];
+    $reselected_payload = new Job_Payload(['hook' => 'reselected_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://reselected.example.test/translations/',
+        $reselected_payload->site_url,
+        'A failed domain-mapping query must not leave a cached route behind'
+    );
+    $GLOBALS['test_mapping_row'] = null;
+    set_private_static_property(Job_Payload::class, 'lookup_cache_enabled', false);
+    set_private_static_property(Job_Payload::class, 'lookup_probe_failed', false);
+
+    set_private_static_property(Job_Payload::class, 'site_url_cache', []);
     $GLOBALS['test_mapping_row'] = null;
     $GLOBALS['test_canonical_mapping_conflicts'] = 1;
     $unroutable_payload = new Job_Payload([
