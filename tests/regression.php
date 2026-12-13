@@ -1512,6 +1512,19 @@ namespace {
         $recovered_payload->site_url,
         'A failed mapping-table probe must be retried instead of cached as an absent table'
     );
+    // A failed mapping SELECT behaves the same: no cached empty or fallback URL.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_row'] = null;
+    $GLOBALS['wpdb']->last_error = 'Lost connection to MySQL server during query';
+    $failed_select_payload = new Job_Payload(['hook' => 'failed_select_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['wpdb']->last_error = '';
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'reselected.example.test', 'secure' => '1'];
+    $reselected_payload = new Job_Payload(['hook' => 'reselected_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://reselected.example.test/translations/',
+        $reselected_payload->site_url,
+        'A failed domain-mapping query must not leave a cached route behind'
+    );
     $GLOBALS['test_mapping_row'] = null;
     set_private_static_property(Job_Payload::class, 'lookup_cache_enabled', false);
     set_private_static_property(Job_Payload::class, 'lookup_probe_failed', false);

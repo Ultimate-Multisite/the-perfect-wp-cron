@@ -344,6 +344,11 @@ class Job_Payload
             . 'AND conflict.blog_id <> candidate.blog_id) '
             . 'ORDER BY candidate.primary_domain DESC, candidate.id DESC LIMIT 1';
         $mapping = $wpdb->get_row($wpdb->prepare($sql, $site_id));
+        if (!empty($wpdb->last_error)) {
+            // A failed SELECT returns null like a missing mapping; keep it out of the URL cache.
+            self::$lookup_probe_failed = true;
+            return '';
+        }
         if (!is_object($mapping) || empty($mapping->domain)) {
             return '';
         }
@@ -379,6 +384,10 @@ class Job_Payload
             strtolower(rtrim(trim($domain), '.')),
             $site_id
         ));
+        if (!empty($wpdb->last_error)) {
+            self::$lookup_probe_failed = true;
+            return false;
+        }
 
         return (int) $conflicts > 0;
     }
