@@ -378,6 +378,94 @@ class Config
         return $removed;
     }
 
+    /**
+     * Remove cache entries whose source path no longer exists, and stale system-id trees.
+     *
+     * The opcache file cache mirrors absolute paths: <dir>/<system-id>/<abs path>[.bin].
+     * Returns the number of filesystem entries removed.
+     */
+    public static function prune_cli_opcache_orphans(): int
+    {
+        $dir = self::cli_opcache_dir();
+        if (!self::cli_opcache_enabled() || is_link($dir) || !is_dir($dir)) {
+            return 0;
+        }
+        if (!function_exists('posix_geteuid') || fileowner($dir) !== posix_geteuid()) {
+            return 0;
+        }
+        $systems = [];
+        foreach (@scandir($dir) ?: [] as $name) {
+            $path = $dir . '/' . $name;
+            if ($name === '.' || $name === '..' || is_link($path) || !is_dir($path)) {
+                continue;
+            }
+            $systems[$name] = (int) @filemtime($path);
+        }
+        if ($systems === []) {
+            return 0;
+        }
+        arsort($systems);
+        $current = (string) array_key_first($systems);
+        $cutoff  = time() - self::cli_opcache_max_age_days() * 86400;
+        $removed = 0;
+        foreach ($systems as $name => $mtime) {
+            $path = $dir . '/' . $name;
+            if ((string) $name !== $current && $mtime < $cutoff) {
+                $removed += self::remove_tree($path);
+                continue;
+            }
+            $removed += self::prune_orphans_in($path, '');
+        }
+        return $removed;
+    }
+
+    /** Walk a mirrored cache directory; $rel is the mirrored absolute path ('' = filesystem root). */
+    private static function prune_orphans_in(string $cache_path, string $rel): int
+    {
+        $removed = 0;
+        foreach (@scandir($cache_path) ?: [] as $name) {
+            if ($name === '.' || $name === '..') {
+                continue;
+            }
+            $entry = $cache_path . '/' . $name;
+            if (is_link($entry)) {
+                $removed += @unlink($entry) ? 1 : 0;
+                continue;
+            }
+            if (is_dir($entry)) {
+                $source = $rel . '/' . $name;
+                if (!file_exists($source)) {
+                    $removed += self::remove_tree($entry);
+                } else {
+                    $removed += self::prune_orphans_in($entry, $source);
+                }
+                continue;
+            }
+            if (str_ends_with($name, '.bin')) {
+                $source = $rel . '/' . substr($name, 0, -4);
+                if (!file_exists($source) && @unlink($entry)) {
+                    $removed++;
+                }
+            }
+        }
+        return $removed;
+    }
+
+    /** Recursively delete a directory without following symlinks; returns entries removed. */
+    private static function remove_tree(string $path): int
+    {
+        if (is_link($path) || !is_dir($path)) {
+            return @unlink($path) ? 1 : 0;
+        }
+        $removed = 0;
+        foreach (@scandir($path) ?: [] as $name) {
+            if ($name !== '.' && $name !== '..') {
+                $removed += self::remove_tree($path . '/' . $name);
+            }
+        }
+        return $removed + (@rmdir($path) ? 1 : 0);
+    }
+
     private static function get(string $name, mixed $default): mixed
     {
         // PHP constant first

@@ -2055,7 +2055,7 @@ class Worker_Process
             Worker::log('[OPCACHE] CLI opcache requested but disabled: extension or cache directory unsafe.');
             return;
         }
-        $removed = Config::prune_cli_opcache();
+        $removed = Config::prune_cli_opcache_orphans() + Config::prune_cli_opcache();
         if ($removed > 0) {
             Worker::log(sprintf('[OPCACHE] Pruned %d stale cache files.', $removed));
         }
