@@ -540,7 +540,7 @@ function qw_scan_site_url_from_registry_entry(array $entry): string
 
 function qw_scan_registry_jobs(array $payload, string $description, int $scan_timeout): array
 {
-    $process = proc_open([PHP_BINARY, __FILE__, '--stdin'], [
+    $process = proc_open([PHP_BINARY, ...Config::inherited_cli_opcache_args(), __FILE__, '--stdin'], [
         0 => ['pipe', 'r'],
         1 => ['pipe', 'w'],
         2 => ['pipe', 'w'],
