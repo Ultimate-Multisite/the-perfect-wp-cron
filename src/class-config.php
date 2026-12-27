@@ -341,7 +341,29 @@ class Config
             return [];
         }
         @chmod($dir, 0700);
-        return ['-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache=' . $dir];
+        // Each job is one short process, so skip the shared memory segment it would set up.
+        return ['-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache=' . $dir, '-d', 'opcache.file_cache_only=1'];
+    }
+
+    /**
+     * PHP CLI arguments that give a child process this process's opcache file cache.
+     *
+     * PHP does not pass -d settings on, so without these every nested scanner compiles
+     * WordPress again. The directory was already validated when this process started.
+     *
+     * @return string[]
+     */
+    public static function inherited_cli_opcache_args(): array
+    {
+        $dir = (string) ini_get('opcache.file_cache');
+        if ($dir === '' || !filter_var(ini_get('opcache.enable_cli'), FILTER_VALIDATE_BOOL)) {
+            return [];
+        }
+        $args = ['-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache=' . $dir];
+        if (filter_var(ini_get('opcache.file_cache_only'), FILTER_VALIDATE_BOOL)) {
+            array_push($args, '-d', 'opcache.file_cache_only=1');
+        }
+        return $args;
     }
 
     /** Delete aged *.bin cache files (capped per pass); returns the number removed. */

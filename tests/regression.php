@@ -647,7 +647,14 @@ namespace {
     putenv('QUEUE_WORKER_OPCACHE_DIR=' . $oc_base . '/cache');
     if (extension_loaded('Zend OPcache') && function_exists('posix_geteuid')) {
         $oc_args = QueueWorker\Config::cli_opcache_args();
-        assert_same(['-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache=' . $oc_base . '/cache'], $oc_args, 'Enabled opcache args must include owned directory');
+        assert_same(['-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache=' . $oc_base . '/cache', '-d', 'opcache.file_cache_only=1'], $oc_args, 'Enabled opcache args must include owned directory');
+        $oc_child = 'require ' . var_export(realpath(__DIR__ . '/../src/class-config.php'), true) . '; echo json_encode(QueueWorker\\Config::inherited_cli_opcache_args());';
+        $oc_run = static fn(array $flags) => json_decode((string) shell_exec(implode(' ', array_map('escapeshellarg', [PHP_BINARY, ...$flags, '-r', $oc_child]))), true);
+        mkdir($oc_base . '/child', 0700);
+        $oc_child_args = str_replace($oc_base . '/cache', $oc_base . '/child', $oc_args);
+        assert_same($oc_child_args, $oc_run($oc_child_args), 'Nested scanners must inherit the active opcache file cache');
+        exec('rm -rf ' . escapeshellarg($oc_base . '/child'));
+        assert_same([], $oc_run(['-d', 'opcache.enable_cli=0']), 'Nested scanners must stay plain without a file cache');
         assert_same('0700', substr(sprintf('%o', fileperms($oc_base . '/cache')), -4), 'Opcache directory must be 0700');
         file_put_contents($oc_base . '/cache/old.bin', 'x');
         touch($oc_base . '/cache/old.bin', time() - 30 * 86400);
