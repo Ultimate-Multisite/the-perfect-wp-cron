@@ -97,13 +97,20 @@ Every setting can be configured via PHP constant (in `wp-config.php`) or environ
 |---|---|---|
 | `QUEUE_WORKER_SOCKET_PATH` | `/tmp/the-perfect-wp-cron.sock` | Unix socket path |
 | `QUEUE_WORKER_RUNTIME_DIR` | worker script directory | Writable directory for Workerman PID, status and internal log files; required when the plugin tree is read-only |
+| `QUEUE_WORKER_CLI_OPCACHE` | `0` | Set to `1` to run job and scanner subprocesses with a per-user opcache file cache (`opcache.enable_cli=1`), cutting WordPress bootstrap CPU. Ignored if the directory is a symlink, not owned by the worker UID, or unwritable |
+| `QUEUE_WORKER_OPCACHE_DIR` | `<runtime dir or system temp>/opcache` | Opcache file cache directory (mode 0700); never share between Unix users |
+| `QUEUE_WORKER_OPCACHE_MAX_AGE_DAYS` | `7` | Cache `*.bin` files older than this are pruned hourly. At worker start and hourly, entries whose source path no longer exists (removed releases) and old system-id directories are also removed |
 | `QUEUE_WORKER_COUNT` | `2` | Number of worker processes (Workerman forks) |
 | `QUEUE_WORKER_MAX_CONCURRENT` | `1` | Max concurrent subprocesses per worker |
 | `QUEUE_WORKER_MAX_BATCH_SIZE` | `50` | Max jobs per subprocess batch |
 | `QUEUE_WORKER_JOB_TIMEOUT` | `300` | Per-job timeout in seconds (SIGALRM) |
 | `QUEUE_WORKER_BATCH_TIMEOUT` | `3600` | Subprocess timeout in seconds (safety net) |
 | `QUEUE_WORKER_RESCAN_INTERVAL` | `60` | Seconds between database rescans |
+| `QUEUE_WORKER_AS_CLEANUP_IDLE_INTERVAL` | `21600` | Action Scheduler cleanup reschedules itself: 300 s after a full 100-row batch (draining a backlog), otherwise (or after an error) after this many seconds; minimum 300 |
 | `QUEUE_WORKER_SCHEDULING_HORIZON` | `3600` | Only keep timers for jobs due within this many seconds; never shorter than the rescan interval |
+| `QUEUE_WORKER_SCHEDULE_JITTER` | `0` | Max seconds (0-3600, `0` = off) of stable extra delay for recurring low-priority and maintenance jobs, derived from a hash of site and hook and capped at half the recurrence interval. Spreads bursts of simultaneous starts; adds up to this much latency (included in `wait_ms`) to those jobs. Never applied to urgent hooks, one-shot events, business recurring hooks, overdue jobs or Action Scheduler jobs |
+| `QUEUE_WORKER_COALESCE_WINDOW` | `0` | Slot grid in seconds (0-3600, `0` = off). Recurring low-priority and maintenance jobs are held until the next slot boundary of a per-site grid (`crc32(site_id) % window` offset), so a site's jobs in one slot start together and share one WordPress boot (up to `QUEUE_WORKER_CRON_MAX_BATCH_SIZE` per process). Delay only, never early, at most one window; included in `wait_ms`. Takes precedence over `QUEUE_WORKER_SCHEDULE_JITTER` for covered jobs. Never applied to urgent hooks, one-shot events, business recurring hooks, overdue jobs or Action Scheduler jobs |
+| `QUEUE_WORKER_COALESCE_EXEMPT_HOOKS` | empty | Comma-separated hook names or `*` patterns never delayed by coalescing (e.g. mail queues) |
 | `QUEUE_WORKER_SCAN_TIMEOUT` | `300` | Full-network scanner subprocess timeout in seconds |
 | `QUEUE_WORKER_EXCLUDED_ISOLATED_NETWORK_IDS` | empty | Comma-separated isolated network IDs owned by dedicated workers |
 | `QUEUE_WORKER_EXCLUDED_ISOLATED_NETWORKS_FILE` | empty | JSON array of dedicated network IDs, or an inventory object with a `networks` object keyed by ID; re-read before each scan and fail-closed if invalid |

@@ -164,6 +164,32 @@ class Config
         return max(1, self::rescan_interval(), (int) self::get('QUEUE_WORKER_SCHEDULING_HORIZON', 3600));
     }
 
+    /**
+     * Maximum stable per-site/hook delay (seconds) for recurring maintenance jobs; 0 disables.
+     */
+    public static function schedule_jitter(): int
+    {
+        return max(0, min(3600, (int) self::get('QUEUE_WORKER_SCHEDULE_JITTER', 0)));
+    }
+
+    /**
+     * Per-site slot grid (seconds) for coalescing recurring low-priority jobs; 0 disables.
+     */
+    public static function coalesce_window(): int
+    {
+        return max(0, min(3600, (int) self::get('QUEUE_WORKER_COALESCE_WINDOW', 0)));
+    }
+
+    /**
+     * Hook names or fnmatch patterns never delayed by coalescing.
+     *
+     * @return list<string>
+     */
+    public static function coalesce_exempt_hooks(): array
+    {
+        return self::normalize_string_list(self::get('QUEUE_WORKER_COALESCE_EXEMPT_HOOKS', []));
+    }
+
     public static function scan_timeout(): int
     {
         return max(1, (int) self::get('QUEUE_WORKER_SCAN_TIMEOUT', 300));
@@ -172,6 +198,11 @@ class Config
     public static function action_scheduler_rescan_interval(): int
     {
         return max(1, (int) self::get('QUEUE_WORKER_AS_RESCAN_INTERVAL', 5));
+    }
+
+    public static function action_scheduler_cleanup_idle_interval(): int
+    {
+        return max(300, (int) self::get('QUEUE_WORKER_AS_CLEANUP_IDLE_INTERVAL', 21600));
     }
 
     /**
@@ -273,6 +304,188 @@ class Config
     public static function log_retention(): int
     {
         return (int) self::get('QUEUE_WORKER_LOG_RETENTION', 7);
+    }
+
+    public static function cli_opcache_enabled(): bool
+    {
+        return in_array(strtolower((string) self::get('QUEUE_WORKER_CLI_OPCACHE', '0')), ['1', 'true', 'on', 'yes'], true);
+    }
+
+    public static function cli_opcache_dir(): string
+    {
+        $dir = trim((string) self::get('QUEUE_WORKER_OPCACHE_DIR', ''));
+        if ($dir !== '') {
+            return rtrim($dir, '/');
+        }
+        $base = self::runtime_dir() !== '' ? self::runtime_dir() : sys_get_temp_dir();
+        return rtrim($base, '/') . '/opcache';
+    }
+
+    public static function cli_opcache_max_age_days(): int
+    {
+        return max(1, (int) self::get('QUEUE_WORKER_OPCACHE_MAX_AGE_DAYS', 7));
+    }
+
+    /** @return string[] PHP CLI arguments, or [] when disabled or unsafe. */
+    public static function cli_opcache_args(): array
+    {
+        if (!self::cli_opcache_enabled() || !extension_loaded('Zend OPcache')) {
+            return [];
+        }
+        $dir = self::cli_opcache_dir();
+        // Compiled code is executed, so the directory must be private to this UID.
+        if (is_link($dir) || (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir))) {
+            return [];
+        }
+        if (!function_exists('posix_geteuid') || fileowner($dir) !== posix_geteuid() || !is_writable($dir)) {
+            return [];
+        }
+        @chmod($dir, 0700);
+        // Each job is one short process, so skip the shared memory segment it would set up.
+        return ['-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache=' . $dir, '-d', 'opcache.file_cache_only=1'];
+    }
+
+    /**
+     * PHP CLI arguments that give a child process this process's opcache file cache.
+     *
+     * PHP does not pass -d settings on, so without these every nested scanner compiles
+     * WordPress again. The directory was already validated when this process started.
+     *
+     * @return string[]
+     */
+    public static function inherited_cli_opcache_args(): array
+    {
+        $dir = (string) ini_get('opcache.file_cache');
+        if ($dir === '' || !filter_var(ini_get('opcache.enable_cli'), FILTER_VALIDATE_BOOL)) {
+            return [];
+        }
+        $args = ['-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache=' . $dir];
+        if (filter_var(ini_get('opcache.file_cache_only'), FILTER_VALIDATE_BOOL)) {
+            array_push($args, '-d', 'opcache.file_cache_only=1');
+        }
+        return $args;
+    }
+
+    /** Delete aged *.bin cache files (capped per pass); returns the number removed. */
+    public static function prune_cli_opcache(int $limit = 5000): int
+    {
+        $dir = self::cli_opcache_dir();
+        if (!self::cli_opcache_enabled() || is_link($dir) || !is_dir($dir)) {
+            return 0;
+        }
+        if (!function_exists('posix_geteuid') || fileowner($dir) !== posix_geteuid()) {
+            return 0;
+        }
+        $cutoff  = time() - self::cli_opcache_max_age_days() * 86400;
+        $removed = 0;
+        $seen    = 0;
+        try {
+            $it = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS)
+            );
+            foreach ($it as $file) {
+                if (++$seen > $limit) {
+                    break;
+                }
+                if ($file->isLink() || !$file->isFile() || $file->getExtension() !== 'bin') {
+                    continue;
+                }
+                if ($file->getMTime() < $cutoff && @unlink($file->getPathname())) {
+                    $removed++;
+                }
+            }
+        } catch (\Throwable $e) {
+            return $removed;
+        }
+        return $removed;
+    }
+
+    /**
+     * Remove cache entries whose source path no longer exists, and stale system-id trees.
+     *
+     * The opcache file cache mirrors absolute paths: <dir>/<system-id>/<abs path>[.bin].
+     * Returns the number of filesystem entries removed.
+     */
+    public static function prune_cli_opcache_orphans(): int
+    {
+        $dir = self::cli_opcache_dir();
+        if (!self::cli_opcache_enabled() || is_link($dir) || !is_dir($dir)) {
+            return 0;
+        }
+        if (!function_exists('posix_geteuid') || fileowner($dir) !== posix_geteuid()) {
+            return 0;
+        }
+        $systems = [];
+        foreach (@scandir($dir) ?: [] as $name) {
+            $path = $dir . '/' . $name;
+            if ($name === '.' || $name === '..' || is_link($path) || !is_dir($path)) {
+                continue;
+            }
+            $systems[$name] = (int) @filemtime($path);
+        }
+        if ($systems === []) {
+            return 0;
+        }
+        arsort($systems);
+        $current = (string) array_key_first($systems);
+        $cutoff  = time() - self::cli_opcache_max_age_days() * 86400;
+        $removed = 0;
+        foreach ($systems as $name => $mtime) {
+            $path = $dir . '/' . $name;
+            if ((string) $name !== $current && $mtime < $cutoff) {
+                $removed += self::remove_tree($path);
+                continue;
+            }
+            $removed += self::prune_orphans_in($path, '');
+        }
+        return $removed;
+    }
+
+    /** Walk a mirrored cache directory; $rel is the mirrored absolute path ('' = filesystem root). */
+    private static function prune_orphans_in(string $cache_path, string $rel): int
+    {
+        $removed = 0;
+        foreach (@scandir($cache_path) ?: [] as $name) {
+            if ($name === '.' || $name === '..') {
+                continue;
+            }
+            $entry = $cache_path . '/' . $name;
+            if (is_link($entry)) {
+                $removed += @unlink($entry) ? 1 : 0;
+                continue;
+            }
+            if (is_dir($entry)) {
+                $source = $rel . '/' . $name;
+                if (!file_exists($source)) {
+                    $removed += self::remove_tree($entry);
+                } else {
+                    $removed += self::prune_orphans_in($entry, $source);
+                }
+                continue;
+            }
+            if (str_ends_with($name, '.bin')) {
+                $source = $rel . '/' . substr($name, 0, -4);
+                if (!file_exists($source) && @unlink($entry)) {
+                    $removed++;
+                }
+            }
+        }
+        return $removed;
+    }
+
+    /** Recursively delete a directory without following symlinks; returns entries removed. */
+    private static function remove_tree(string $path): int
+    {
+        if (is_link($path) || !is_dir($path)) {
+            return @unlink($path) ? 1 : 0;
+        }
+        $removed = 0;
+        foreach (@scandir($path) ?: [] as $name) {
+            if ($name !== '.' && $name !== '..') {
+                $removed += self::remove_tree($path . '/' . $name);
+            }
+        }
+        return $removed + (@rmdir($path) ? 1 : 0);
     }
 
     private static function get(string $name, mixed $default): mixed

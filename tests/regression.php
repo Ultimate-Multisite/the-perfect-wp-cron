@@ -165,8 +165,10 @@ namespace {
         public function clean_actions(array $statuses, DateTime $cutoff, int $batch_size): array
         {
             self::$calls[] = [$statuses, $cutoff->getTimestamp(), $batch_size];
-            return [];
+            return self::$result;
         }
+
+        public static array $result = [];
     }
 }
 
@@ -285,6 +287,7 @@ namespace {
     {
         public string $prefix = 'wp_';
         public string $base_prefix = 'wp_';
+        public string $last_error = '';
         public array $queries = [];
         public array $query_results = [];
         public array $cron_site_locks = [];
@@ -480,6 +483,28 @@ namespace {
         return true;
     }
 
+    function wp_schedule_single_event(int $timestamp, string $hook): bool
+    {
+        $GLOBALS['test_scheduled_hooks'][$hook] = $timestamp;
+        $GLOBALS['test_created_events'][] = [$timestamp, '', $hook];
+        return true;
+    }
+
+    function wp_get_scheduled_event(string $hook)
+    {
+        if (!isset($GLOBALS['test_scheduled_hooks'][$hook])) {
+            return false;
+        }
+        return (object) ['schedule' => $GLOBALS['test_event_schedule'][$hook] ?? false];
+    }
+
+    function wp_clear_scheduled_hook(string $hook): int
+    {
+        unset($GLOBALS['test_scheduled_hooks'][$hook], $GLOBALS['test_event_schedule'][$hook]);
+        $GLOBALS['test_cleared_hooks'][] = $hook;
+        return 1;
+    }
+
     function apply_filters(string $hook, $value)
     {
         return $GLOBALS['test_filter_values'][$hook] ?? $value;
@@ -588,6 +613,13 @@ namespace {
         $reflection->setValue($object, $value);
     }
 
+    function set_private_static_property(string $class, string $property, mixed $value): void
+    {
+        $reflection = new ReflectionProperty($class, $property);
+        $reflection->setAccessible(true);
+        $reflection->setValue(null, $value);
+    }
+
     function invoke_private(object $object, string $method, array $args = [])
     {
         $reflection = new ReflectionMethod($object, $method);
@@ -607,6 +639,55 @@ namespace {
     require_once __DIR__ . '/../src/class-worker-process.php';
     require_once __DIR__ . '/../src/class-action-scheduler-bridge.php';
     require_once __DIR__ . '/../src/class-systemd-notifier.php';
+
+    $oc_base = sys_get_temp_dir() . '/qw-opcache-test-' . getmypid();
+    putenv('QUEUE_WORKER_CLI_OPCACHE');
+    assert_same([], QueueWorker\Config::cli_opcache_args(), 'Opcache args must be empty when disabled');
+    putenv('QUEUE_WORKER_CLI_OPCACHE=1');
+    putenv('QUEUE_WORKER_OPCACHE_DIR=' . $oc_base . '/cache');
+    if (extension_loaded('Zend OPcache') && function_exists('posix_geteuid')) {
+        $oc_args = QueueWorker\Config::cli_opcache_args();
+        assert_same(['-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache=' . $oc_base . '/cache', '-d', 'opcache.file_cache_only=1'], $oc_args, 'Enabled opcache args must include owned directory');
+        $oc_child = 'require ' . var_export(realpath(__DIR__ . '/../src/class-config.php'), true) . '; echo json_encode(QueueWorker\\Config::inherited_cli_opcache_args());';
+        $oc_run = static fn(array $flags) => json_decode((string) shell_exec(implode(' ', array_map('escapeshellarg', [PHP_BINARY, ...$flags, '-r', $oc_child]))), true);
+        mkdir($oc_base . '/child', 0700);
+        $oc_child_args = str_replace($oc_base . '/cache', $oc_base . '/child', $oc_args);
+        assert_same($oc_child_args, $oc_run($oc_child_args), 'Nested scanners must inherit the active opcache file cache');
+        exec('rm -rf ' . escapeshellarg($oc_base . '/child'));
+        assert_same([], $oc_run(['-d', 'opcache.enable_cli=0']), 'Nested scanners must stay plain without a file cache');
+        assert_same('0700', substr(sprintf('%o', fileperms($oc_base . '/cache')), -4), 'Opcache directory must be 0700');
+        file_put_contents($oc_base . '/cache/old.bin', 'x');
+        touch($oc_base . '/cache/old.bin', time() - 30 * 86400);
+        file_put_contents($oc_base . '/cache/new.bin', 'x');
+        assert_same(1, QueueWorker\Config::prune_cli_opcache(), 'Prune must remove only aged bin files');
+        assert_true(file_exists($oc_base . '/cache/new.bin'), 'Prune must keep fresh files');
+        unlink($oc_base . '/cache/new.bin');
+        $oc_live = $oc_base . '/live';
+        mkdir($oc_live, 0700, true);
+        file_put_contents($oc_live . '/a.php', '<?php');
+        $oc_sys = $oc_base . '/cache/sys1';
+        mkdir($oc_sys . $oc_live, 0700, true);
+        mkdir($oc_sys . $oc_base . '/gone/sub', 0700, true);
+        file_put_contents($oc_sys . $oc_live . '/a.php.bin', 'x');
+        file_put_contents($oc_sys . $oc_live . '/b.php.bin', 'x');
+        file_put_contents($oc_sys . $oc_base . '/gone/sub/c.php.bin', 'x');
+        QueueWorker\Config::prune_cli_opcache_orphans();
+        assert_true(file_exists($oc_sys . $oc_live . '/a.php.bin'), 'Orphan prune must keep entries with existing source');
+        assert_true(!file_exists($oc_sys . $oc_live . '/b.php.bin'), 'Orphan prune must remove missing source file entries');
+        assert_true(!file_exists($oc_sys . $oc_base . '/gone'), 'Orphan prune must remove missing source directories');
+        unlink($oc_sys . $oc_live . '/a.php.bin');
+        unlink($oc_live . '/a.php');
+        rmdir($oc_live);
+        QueueWorker\Config::prune_cli_opcache_orphans();
+        exec('rm -rf ' . escapeshellarg($oc_base . '/cache/sys1'));
+        rmdir($oc_base . '/cache');
+        symlink(sys_get_temp_dir(), $oc_base . '/cache');
+        assert_same([], QueueWorker\Config::cli_opcache_args(), 'Symlinked opcache directory must be rejected');
+        unlink($oc_base . '/cache');
+    }
+    @rmdir($oc_base);
+    putenv('QUEUE_WORKER_CLI_OPCACHE');
+    putenv('QUEUE_WORKER_OPCACHE_DIR');
 
     $original_notify_socket = getenv('NOTIFY_SOCKET');
     putenv('NOTIFY_SOCKET');
@@ -638,8 +719,13 @@ namespace {
     assert_same($cleanup_hook, $GLOBALS['test_created_events'][0][2], 'Cleanup must have its own worker-managed hook');
     assert_same(false, Cron_Event_Filter::should_bypass($cleanup_hook), 'Maintenance must not use a bypassed AS runner hook');
     assert_same(300, QueueWorker\Action_Scheduler_Bridge::cleanup_schedule([])['qw_every_five_minutes']['interval'], 'Maintenance cadence must be bounded');
+    assert_same('', $GLOBALS['test_created_events'][0][1], 'Cleanup must be a single event');
     $cleanup_now = time();
+    $GLOBALS['test_scheduled_hooks'] = [];
+    $GLOBALS['test_created_events'] = [];
     QueueWorker\Action_Scheduler_Bridge::cleanup();
+    assert_same(1, count($GLOBALS['test_created_events']), 'Cleanup must reschedule exactly once');
+    assert_true(abs($GLOBALS['test_created_events'][0][0] - ($cleanup_now + 21600)) <= 2, 'Empty pass must wait the idle interval');
     assert_same(['complete', 'canceled'], ActionScheduler_QueueCleaner::$calls[0][0], 'Cleanup must only target terminal nonfailed statuses');
     assert_same(100, ActionScheduler_QueueCleaner::$calls[0][2], 'Cleanup must cap each status batch');
     assert_true(abs(ActionScheduler_QueueCleaner::$calls[0][1] - ($cleanup_now - 2678400)) <= 1, 'Cleanup must retain 31 days by default');
@@ -657,14 +743,35 @@ namespace {
     }
     assert_true($invalid_retention_rejected, 'Invalid retention must fail closed');
     assert_same(2, count(ActionScheduler_QueueCleaner::$calls), 'Invalid retention must not invoke the cleaner');
+    assert_same(1, count($GLOBALS['test_created_events']), 'Rejected pass must not stack events');
     $GLOBALS['test_filter_values'] = [];
+    $GLOBALS['test_scheduled_hooks'] = [];
+    $GLOBALS['test_created_events'] = [];
+    ActionScheduler_QueueCleaner::$result = range(1, 100);
+    QueueWorker\Action_Scheduler_Bridge::cleanup();
+    assert_true(abs($GLOBALS['test_created_events'][0][0] - (time() + 300)) <= 2, 'Full batch must drain after 300 s');
+    ActionScheduler_QueueCleaner::$result = range(1, 99);
+    $GLOBALS['test_scheduled_hooks'] = [];
+    $GLOBALS['test_created_events'] = [];
+    QueueWorker\Action_Scheduler_Bridge::cleanup();
+    assert_true(abs($GLOBALS['test_created_events'][0][0] - (time() + 21600)) <= 2, 'Partial batch must use idle interval');
+    ActionScheduler_QueueCleaner::$result = [];
+    $GLOBALS['test_scheduled_hooks'] = [$cleanup_hook => 1];
+    $GLOBALS['test_event_schedule'][$cleanup_hook] = 'qw_every_five_minutes';
+    $GLOBALS['test_created_events'] = [];
+    QueueWorker\Action_Scheduler_Bridge::register();
+    assert_same(1, count($GLOBALS['test_created_events']), 'Legacy recurring event must be replaced by one single event');
+    assert_same([$cleanup_hook], $GLOBALS['test_cleared_hooks'], 'Legacy recurring event must be cleared');
+    $GLOBALS['test_scheduled_hooks'] = [];
+    $GLOBALS['test_created_events'] = [];
     $GLOBALS['test_registered_hooks']['action_scheduler_run_actions_cleanup_hook'] = 10;
     $GLOBALS['test_scheduled_hooks']['action_scheduler_run_actions_cleanup_hook'] = time() + 60;
     QueueWorker\Action_Scheduler_Bridge::cleanup();
-    assert_same(2, count(ActionScheduler_QueueCleaner::$calls), 'An independent native cleaner must not be duplicated');
+    assert_same(0, count($GLOBALS['test_created_events']), 'Native cleanup must not get a bridge event');
+    assert_same(4, count(ActionScheduler_QueueCleaner::$calls), 'An independent native cleaner must not be duplicated');
     $GLOBALS['test_scheduled_hooks'] = [];
     QueueWorker\Action_Scheduler_Bridge::cleanup();
-    assert_same(3, count(ActionScheduler_QueueCleaner::$calls), 'A registered but unscheduled native hook must not suppress maintenance');
+    assert_same(5, count(ActionScheduler_QueueCleaner::$calls), 'A registered but unscheduled native hook must not suppress maintenance');
     $GLOBALS['test_registered_hooks'] = [];
     $GLOBALS['test_actions'] = [];
     $GLOBALS['test_filters'] = [];
@@ -857,6 +964,53 @@ namespace {
         'The worker must not retain timers beyond its bounded scheduling horizon'
     );
 
+    $jitter_mk = fn(array $o) => new Job_Payload($o + [
+        'site_id' => 7, 'site_url' => 'https://tenant.example.test', 'hook' => 'jitter_cleanup_hook',
+        'args' => [], 'timestamp' => time() + 30, 'schedule' => 'hourly', 'interval' => 3600, 'source' => 'wp_cron',
+    ]);
+    $jitter_worker = new Worker_Process(__FILE__, 'example.test', __FILE__);
+    assert_same(0, invoke_private($jitter_worker, 'jitter_for', [$jitter_mk([])]), 'Jitter must be off by default');
+    set_private_property($jitter_worker, 'schedule_jitter', 600);
+    $jitter_a = invoke_private($jitter_worker, 'jitter_for', [$jitter_mk([])]);
+    assert_same($jitter_a, invoke_private($jitter_worker, 'jitter_for', [$jitter_mk([])]), 'Jitter must be stable per site and hook');
+    assert_true($jitter_a >= 0 && $jitter_a <= 600, 'Jitter must stay within the window');
+    assert_true(invoke_private($jitter_worker, 'jitter_for', [$jitter_mk(['interval' => 20])]) <= 10, 'Jitter must be capped at half the interval');
+    assert_same(0, invoke_private($jitter_worker, 'jitter_for', [$jitter_mk(['schedule' => '', 'interval' => 0])]), 'One-shot events must not be jittered');
+    assert_same(0, invoke_private($jitter_worker, 'jitter_for', [$jitter_mk(['source' => 'action_scheduler'])]), 'Action Scheduler jobs must not be jittered');
+    assert_same(0, invoke_private($jitter_worker, 'jitter_for', [$jitter_mk(['timestamp' => time() - 5])]), 'Overdue jobs must not be jittered');
+    set_private_property($jitter_worker, 'urgent_hooks', ['jitter_cleanup_hook']);
+    assert_same(0, invoke_private($jitter_worker, 'jitter_for', [$jitter_mk([])]), 'Urgent hooks must not be jittered');
+
+    $co_worker = new Worker_Process(__FILE__, 'example.test', __FILE__);
+    $co_ts = time() + 1000;
+    $co_mk = fn(array $o) => new Job_Payload($o + [
+        'site_id' => 7, 'site_url' => 'https://tenant.example.test', 'hook' => 'co_cleanup_hook',
+        'schedule' => 'hourly', 'interval' => 3600, 'timestamp' => $co_ts, 'source' => 'wp_cron',
+    ]);
+    $co_for = fn(Job_Payload $p) => invoke_private($co_worker, 'coalesced_timestamp_for', [$p]);
+    assert_same($co_ts, $co_for($co_mk([])), 'Coalescing must be off by default');
+    set_private_property($co_worker, 'coalesce_window', 300);
+    set_private_property($co_worker, 'low_priority_hooks', ['co_cleanup_hook']);
+    $co_a = $co_for($co_mk([]));
+    assert_true($co_a >= $co_ts && $co_a - $co_ts < 300, 'Coalesced start must never be early and within one window');
+    assert_same(crc32('7') % 300, $co_a % 300, 'Slot must align to the per-site offset');
+    $co_b = $co_for($co_mk(['timestamp' => $co_a - 2]));
+    assert_same($co_a, $co_b, 'Same-slot payloads of one site must start together');
+    $co_offsets = [];
+    foreach ([1, 2, 3, 4, 5, 6] as $co_site) {
+        $co_offsets[$co_for($co_mk(['site_id' => $co_site])) % 300] = true;
+    }
+    assert_true(count($co_offsets) > 1, 'Different sites must use different offsets');
+    assert_same($co_ts, $co_for($co_mk(['schedule' => '', 'interval' => 0])), 'One-shots must not be coalesced');
+    assert_same($co_ts, $co_for($co_mk(['source' => 'action_scheduler'])), 'Action Scheduler jobs must not be coalesced');
+    $co_over = time() - 5;
+    assert_same($co_over, $co_for($co_mk(['timestamp' => $co_over])), 'Overdue jobs must not be coalesced');
+    set_private_property($co_worker, 'coalesce_exempt_hooks', ['co_*']);
+    assert_same($co_ts, $co_for($co_mk([])), 'Exempt hooks must not be coalesced');
+    set_private_property($co_worker, 'coalesce_exempt_hooks', []);
+    set_private_property($co_worker, 'urgent_hooks', ['co_cleanup_hook']);
+    assert_same($co_ts, $co_for($co_mk([])), 'Urgent hooks must not be coalesced');
+
     Worker_Process::ensure_lock_table();
     assert_true(
         str_contains(implode("\n", $GLOBALS['wpdb']->queries), 'KEY claimed_at (claimed_at)'),
@@ -1019,8 +1173,16 @@ namespace {
     assert_true(
         str_contains($scan_script, 'qw_scan_full_network_jobs($scheduling_horizon, $scan_timeout)')
             && str_contains($scan_script, 'qw_scan_registry_jobs([')
-            && str_contains($scan_script, '$deadline = time() + $scheduling_horizon;'),
+            && str_contains($scan_script, '$deadline = time() + $scheduling_horizon;')
+            && str_contains($scan_script, "'date_compare' => '<='")
+            && str_contains($scan_script, "'date'         => new \DateTime('@' . \$deadline)"),
         'The scanner subprocess must enumerate the full network and reject jobs beyond the scheduling horizon'
+    );
+    assert_true(
+        str_contains($scan_script, 'Job_Payload::enable_lookup_cache();')
+            && str_contains($scan_script, 'returning partial results')
+            && str_contains($scan_script, "'%' . \$wpdb->esc_like('actionscheduler_') . '%'"),
+        'The scanner must cache routing lookups, batch Action Scheduler table probes and stop at its deadline'
     );
     assert_true(
         str_contains($scan_script, "'network_id' => \$current_network_id")
@@ -1309,6 +1471,8 @@ namespace {
         $switched_cron_payload->site_url,
         'WP-Cron factory payloads must preserve the canonical switched-site bootstrap URL'
     );
+    set_private_static_property(Job_Payload::class, 'site_url_cache', []);
+    set_private_static_property(Job_Payload::class, 'domain_mapping_table_cache', []);
     $GLOBALS['test_mapping_table_exists'] = true;
     $GLOBALS['test_mapping_row'] = (object) [
         'domain' => 'translate.example.test',
@@ -1326,6 +1490,71 @@ namespace {
         'Payload URL must prefer a uniquely owned active domain mapping'
     );
 
+    // The resident worker never enables the cache, so a mapping change made
+    // while it runs reaches the next payload for the same blog.
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'renamed.example.test', 'secure' => '1'];
+    $remapped_payload = new Job_Payload(['hook' => 'remapped_site_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://renamed.example.test/translations/',
+        $remapped_payload->site_url,
+        'Without an enabled lookup cache a changed domain mapping must apply immediately'
+    );
+    Job_Payload::enable_lookup_cache();
+    $first_cached_payload = new Job_Payload(['hook' => 'cached_site_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'translate.example.test', 'secure' => '1'];
+    $second_cached_payload = new Job_Payload(['hook' => 'cached_site_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        $first_cached_payload->site_url,
+        $second_cached_payload->site_url,
+        'A scanner-enabled lookup cache must resolve each blog route once per process'
+    );
+    // The same blog resolves differently when reached directly or through a switch.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_row'] = null;
+    $GLOBALS['test_canonical_mapping_conflicts'] = 0;
+    $GLOBALS['test_ms_switched'] = false;
+    $direct_payload = new Job_Payload(['hook' => 'direct_site_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['test_ms_switched'] = true;
+    $switched_again = new Job_Payload(['hook' => 'switched_again_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://translate.internal.test/translations/',
+        $switched_again->site_url,
+        'A direct lookup of a blog must not be served to a later lookup of the same blog through a switch'
+    );
+    assert_true($direct_payload->site_url !== $switched_again->site_url, 'Direct and switched routes are cached separately');
+
+    // A failed probe must not be remembered as a missing table or a settled route.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_table_exists'] = false;
+    $GLOBALS['wpdb']->last_error = 'MySQL server has gone away';
+    $failed_probe_payload = new Job_Payload(['hook' => 'failed_probe_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['wpdb']->last_error = '';
+    $GLOBALS['test_mapping_table_exists'] = true;
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'recovered.example.test', 'secure' => '1'];
+    $recovered_payload = new Job_Payload(['hook' => 'recovered_probe_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://recovered.example.test/translations/',
+        $recovered_payload->site_url,
+        'A failed mapping-table probe must be retried instead of cached as an absent table'
+    );
+    // A failed mapping SELECT behaves the same: no cached empty or fallback URL.
+    Job_Payload::enable_lookup_cache();
+    $GLOBALS['test_mapping_row'] = null;
+    $GLOBALS['wpdb']->last_error = 'Lost connection to MySQL server during query';
+    $failed_select_payload = new Job_Payload(['hook' => 'failed_select_hook', 'timestamp' => 1710000000]);
+    $GLOBALS['wpdb']->last_error = '';
+    $GLOBALS['test_mapping_row'] = (object) ['domain' => 'reselected.example.test', 'secure' => '1'];
+    $reselected_payload = new Job_Payload(['hook' => 'reselected_hook', 'timestamp' => 1710000000]);
+    assert_same(
+        'https://reselected.example.test/translations/',
+        $reselected_payload->site_url,
+        'A failed domain-mapping query must not leave a cached route behind'
+    );
+    $GLOBALS['test_mapping_row'] = null;
+    set_private_static_property(Job_Payload::class, 'lookup_cache_enabled', false);
+    set_private_static_property(Job_Payload::class, 'lookup_probe_failed', false);
+
+    set_private_static_property(Job_Payload::class, 'site_url_cache', []);
     $GLOBALS['test_mapping_row'] = null;
     $GLOBALS['test_canonical_mapping_conflicts'] = 1;
     $unroutable_payload = new Job_Payload([

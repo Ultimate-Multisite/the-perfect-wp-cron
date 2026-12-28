@@ -6,6 +6,17 @@ class Job_Payload
 {
     private const ISOLATED_SITE_FACTOR = 4294967296;
 
+    /**
+     * Site routing lookups are cached only in short-lived scanner processes.
+     * The resident worker rescans in-process for up to its uptime limit, so a
+     * process-lifetime cache there would keep routing jobs to a domain mapping
+     * that changed after the first rescan.
+     */
+    private static bool $lookup_cache_enabled = false;
+    private static bool $lookup_probe_failed = false;
+    private static array $site_url_cache = [];
+    private static array $domain_mapping_table_cache = [];
+
     public int $site_id;
     public int $isolated_network_id;
     public int $local_site_id;
@@ -236,7 +247,44 @@ class Job_Payload
      * runs. Prefer a uniquely owned active domain mapping. Fall back to the
      * wp_blogs domain only when another blog has not claimed it.
      */
+    /**
+     * Cache site routing lookups for the rest of this process.
+     *
+     * Call only from a process whose lifetime is one scan (bin/scan-cron.php),
+     * never from the resident worker.
+     */
+    public static function enable_lookup_cache(): void
+    {
+        self::$lookup_cache_enabled = true;
+        self::$site_url_cache = [];
+        self::$domain_mapping_table_cache = [];
+    }
+
     private static function current_site_url(): string
+    {
+        $site_id = get_current_blog_id();
+        if (!self::$lookup_cache_enabled) {
+            return self::resolve_current_site_url($site_id);
+        }
+        // The resolved URL depends on the blog and on whether it is reached
+        // through a switch, so both belong in the key.
+        $key = $site_id . (function_exists('ms_is_switched') && ms_is_switched() ? ':switched' : ':direct');
+        if (array_key_exists($key, self::$site_url_cache)) {
+            return self::$site_url_cache[$key];
+        }
+
+        self::$lookup_probe_failed = false;
+        $url = self::resolve_current_site_url($site_id);
+        // A failed probe can make a conflicting domain look routable; retry it
+        // on the next payload rather than keeping that answer.
+        if (!self::$lookup_probe_failed) {
+            self::$site_url_cache[$key] = $url;
+        }
+
+        return $url;
+    }
+
+    private static function resolve_current_site_url(int $site_id): string
     {
         $site_url = get_site_url();
 
@@ -244,7 +292,7 @@ class Job_Payload
             return $site_url;
         }
 
-        $site = get_site(get_current_blog_id());
+        $site = get_site($site_id);
         if (!$site || empty($site->domain)) {
             return $site_url;
         }
@@ -261,7 +309,6 @@ class Job_Payload
             $path = '/' . $path;
         }
 
-        $site_id = get_current_blog_id();
         $mapped_url = self::current_mapped_site_url($site_id, $path, $scheme === 'https');
         if ($mapped_url !== '') {
             return $mapped_url;
@@ -286,8 +333,7 @@ class Job_Payload
             return '';
         }
 
-        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
-        if ($found !== $table) {
+        if (!self::domain_mapping_table_exists($table)) {
             return '';
         }
 
@@ -298,6 +344,11 @@ class Job_Payload
             . 'AND conflict.blog_id <> candidate.blog_id) '
             . 'ORDER BY candidate.primary_domain DESC, candidate.id DESC LIMIT 1';
         $mapping = $wpdb->get_row($wpdb->prepare($sql, $site_id));
+        if (!empty($wpdb->last_error)) {
+            // A failed SELECT returns null like a missing mapping; keep it out of the URL cache.
+            self::$lookup_probe_failed = true;
+            return '';
+        }
         if (!is_object($mapping) || empty($mapping->domain)) {
             return '';
         }
@@ -322,8 +373,7 @@ class Job_Payload
             return false;
         }
 
-        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
-        if ($found !== $table) {
+        if (!self::domain_mapping_table_exists($table)) {
             return false;
         }
 
@@ -334,7 +384,36 @@ class Job_Payload
             strtolower(rtrim(trim($domain), '.')),
             $site_id
         ));
+        if (!empty($wpdb->last_error)) {
+            self::$lookup_probe_failed = true;
+            return false;
+        }
 
         return (int) $conflicts > 0;
+    }
+
+    /**
+     * Probe the mapping table, caching the answer once a scanner enabled it.
+     */
+    private static function domain_mapping_table_exists(string $table): bool
+    {
+        global $wpdb;
+
+        if (self::$lookup_cache_enabled && array_key_exists($table, self::$domain_mapping_table_cache)) {
+            return self::$domain_mapping_table_cache[$table];
+        }
+
+        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+        $exists = $found === $table;
+        if (!$exists && !empty($wpdb->last_error)) {
+            // A failed query returns null like a missing table; never cache it as absence.
+            self::$lookup_probe_failed = true;
+            return false;
+        }
+        if (self::$lookup_cache_enabled) {
+            self::$domain_mapping_table_cache[$table] = $exists;
+        }
+
+        return $exists;
     }
 }

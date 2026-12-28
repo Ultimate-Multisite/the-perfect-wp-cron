@@ -64,6 +64,10 @@ class Worker_Process
     private array $pending_as_batch = [];
 
     private int $running_jobs = 0;
+    private int $schedule_jitter = 0;
+    private int $coalesce_window = 0;
+    /** @var list<string> */
+    private array $coalesce_exempt_hooks = [];
     private int $start_time;
     private bool $is_rescanning = false;
     /** @var array{process: resource, pipes: array, started: int, stdout: string, stderr: string}|null */
@@ -101,6 +105,9 @@ class Worker_Process
         $this->batch_timeout   = Config::batch_timeout();
         $this->rescan_interval = Config::rescan_interval();
         $this->scheduling_horizon = Config::scheduling_horizon();
+        $this->schedule_jitter = Config::schedule_jitter();
+        $this->coalesce_window = Config::coalesce_window();
+        $this->coalesce_exempt_hooks = Config::coalesce_exempt_hooks();
         $this->scan_timeout    = Config::scan_timeout();
         $this->memory_limit    = Config::memory_limit();
         $this->uptime_limit    = Config::uptime_limit();
@@ -179,6 +186,9 @@ class Worker_Process
         if ($stagger > 0) {
             Timer::add($stagger, function () {}, null, false);
         }
+
+        $this->maintain_cli_opcache();
+        Timer::add(3600, fn() => $this->maintain_cli_opcache());
 
         // Memory and uptime watchdog
         Timer::add(30, function () use ($worker_id) {
@@ -322,10 +332,63 @@ class Worker_Process
         // Workerman timers must use a positive interval. Due or overdue
         // payloads still need to run immediately, so schedule them on the next
         // event-loop tick instead of passing 0 to Timer::add().
-        $delay = max(0.001, $payload->timestamp - time());
+        $due = $this->coalesced_timestamp_for($payload);
+        $delay = max(0.001, $due - time());
+        if ($due === $payload->timestamp) {
+            $delay += $this->jitter_for($payload);
+        }
         $timer_id = Timer::add($delay, fn($p) => $this->execute_job($p), [$payload], false);
         $this->pending_timers[$key] = $timer_id;
         $this->pending_timer_payloads[$key] = $payload;
+    }
+
+    /**
+     * Slot-aligned start time for eligible recurring low-priority payloads.
+     *
+     * Rounds the due time up to the next boundary of a per-site grid so that
+     * jobs of one site in the same slot start together and share a process.
+     * Returns the original timestamp when coalescing is off or excluded; never
+     * returns an earlier time. Takes precedence over jitter.
+     */
+    private function coalesced_timestamp_for(Job_Payload $payload): int
+    {
+        $timestamp = (int) $payload->timestamp;
+        $window = $this->coalesce_window;
+        if ($window <= 0
+            || $payload->source === 'action_scheduler'
+            || !$payload->is_recurring()
+            || $timestamp <= time()
+            || $this->payload_priority_rank($payload) < 35
+            || $this->hook_matches($payload->hook, $this->coalesce_exempt_hooks)
+        ) {
+            return $timestamp;
+        }
+
+        $offset = crc32((string) $payload->site_id) % $window;
+
+        return (int) (ceil(($timestamp - $offset) / $window) * $window + $offset);
+    }
+
+    /**
+     * Stable extra delay (seconds) for recurring maintenance payloads; 0 when off or excluded.
+     */
+    private function jitter_for(Job_Payload $payload): int
+    {
+        if ($this->schedule_jitter <= 0
+            || $payload->source === 'action_scheduler'
+            || !$payload->is_recurring()
+            || $payload->timestamp <= time()
+            || $this->payload_priority_rank($payload) < 35
+        ) {
+            return 0;
+        }
+
+        $cap = min($this->schedule_jitter, intdiv((int) $payload->interval, 2));
+        if ($cap <= 0) {
+            return 0;
+        }
+
+        return crc32($payload->site_id . ':' . $payload->hook) % ($cap + 1);
     }
 
     /**
@@ -414,7 +477,7 @@ class Worker_Process
         $json_data = json_encode($json_array);
         // No shell wrapper: termination/reaping must address the actual PHP
         // executor, not leave its child running after a shell is killed.
-        $process = proc_open([PHP_BINARY, $this->execute_script, '--stdin'], [
+        $process = proc_open([PHP_BINARY, ...Config::cli_opcache_args(), $this->execute_script, '--stdin'], [
             0 => ['pipe', 'r'],
             1 => ['pipe', 'w'],
             2 => ['pipe', 'w'],
@@ -1061,7 +1124,7 @@ class Worker_Process
             return false;
         }
 
-        $process = proc_open([PHP_BINARY, $this->scan_script, '--stdin'], [
+        $process = proc_open([PHP_BINARY, ...Config::cli_opcache_args(), $this->scan_script, '--stdin'], [
             0 => ['pipe', 'r'],
             1 => ['pipe', 'w'],
             2 => ['pipe', 'w'],
@@ -1396,7 +1459,8 @@ class Worker_Process
             return;
         }
 
-        $cmd = sprintf('php %s --stdin', escapeshellarg($this->scan_script));
+        $opcache_args = implode('', array_map(static fn($a) => escapeshellarg($a) . ' ', Config::cli_opcache_args()));
+        $cmd = sprintf('php %s%s --stdin', $opcache_args, escapeshellarg($this->scan_script));
         $process = proc_open($cmd, [
             0 => ['pipe', 'r'],
             1 => ['pipe', 'w'],
@@ -1982,6 +2046,21 @@ class Worker_Process
     /**
      * Check memory and uptime limits, trigger restart if exceeded.
      */
+    private function maintain_cli_opcache(): void
+    {
+        if (!Config::cli_opcache_enabled()) {
+            return;
+        }
+        if (Config::cli_opcache_args() === []) {
+            Worker::log('[OPCACHE] CLI opcache requested but disabled: extension or cache directory unsafe.');
+            return;
+        }
+        $removed = Config::prune_cli_opcache_orphans() + Config::prune_cli_opcache();
+        if ($removed > 0) {
+            Worker::log(sprintf('[OPCACHE] Pruned %d stale cache files.', $removed));
+        }
+    }
+
     private function check_limits(int $worker_id): void
     {
         if ($this->is_draining) {
