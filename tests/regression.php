@@ -772,6 +772,21 @@ namespace {
     $GLOBALS['test_scheduled_hooks'] = [];
     QueueWorker\Action_Scheduler_Bridge::cleanup();
     assert_same(5, count(ActionScheduler_QueueCleaner::$calls), 'A registered but unscheduled native hook must not suppress maintenance');
+    $native_handlers = static function (array $registered, array $scheduled): array {
+        $GLOBALS['test_actions'] = [];
+        $GLOBALS['test_registered_hooks'] = $registered;
+        $GLOBALS['test_scheduled_hooks'] = $scheduled;
+        QueueWorker\Action_Scheduler_Bridge::register();
+        return array_column(array_filter(
+            $GLOBALS['test_actions'],
+            static fn(array $action): bool => $action['hook'] === 'action_scheduler_run_actions_cleanup_hook'
+        ), 'callback');
+    };
+    $native_hook = 'action_scheduler_run_actions_cleanup_hook';
+    assert_same([[QueueWorker\Action_Scheduler_Bridge::class, 'cleanup']], $native_handlers([], []), 'A leftover AS 4.1 cleanup action must have a handler');
+    assert_same([], $native_handlers([$native_hook => 10], []), 'The native AS 4.1 handler must not be duplicated');
+    assert_same([], $native_handlers([], [$native_hook => time() + 60]), 'An orphaned WP-Cron event must not look like a native cleaner');
+    $GLOBALS['test_scheduled_hooks'] = [];
     $GLOBALS['test_registered_hooks'] = [];
     $GLOBALS['test_actions'] = [];
     $GLOBALS['test_filters'] = [];
