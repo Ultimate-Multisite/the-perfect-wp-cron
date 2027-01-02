@@ -213,6 +213,10 @@ registered callback takes precedence. An orphaned event without a callback, or
 a callback with no event, does not suppress this fallback. `qw_cleanup_job_log`
 is separate maintenance for worker logs.
 
+Action Scheduler 4.1 queues that hook as a daily action. If the plugin bundling
+4.1 is deactivated and an older copy loads, the bridge handles the leftover
+action with the same bounded pass, so it completes instead of failing daily.
+
 Large existing AS tables will drain gradually; do not increase the batch size or
 bulk-delete historical records without reviewing database load and retention
 requirements. Before rollout, check the effective retention filters and terminal

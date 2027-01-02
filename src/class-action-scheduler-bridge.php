@@ -5,6 +5,7 @@ namespace QueueWorker;
 class Action_Scheduler_Bridge
 {
     public const CLEANUP_HOOK = 'qw_cleanup_action_scheduler';
+    private const NATIVE_CLEANUP_HOOK = 'action_scheduler_run_actions_cleanup_hook';
     private const CLEANUP_SCHEDULE = 'qw_every_five_minutes';
     private const CLEANUP_BATCH_SIZE = 100;
     private const CLEANUP_DRAIN_DELAY = 300;
@@ -23,6 +24,16 @@ class Action_Scheduler_Bridge
         self::register_stored_action_hook();
         add_filter('cron_schedules', [__CLASS__, 'cleanup_schedule']);
         add_action(self::CLEANUP_HOOK, [__CLASS__, 'cleanup']);
+
+        // Action Scheduler 4.1 queues its cleaner as a daily recurring action.
+        // When the plugin bundling 4.1 is deactivated, an older copy loads and
+        // that action fails every day because nothing handles it. Handle it here.
+        // A WP-Cron event on the same hook is left alone: see has_native_cleanup().
+        if (has_action(self::NATIVE_CLEANUP_HOOK) === false
+            && wp_next_scheduled(self::NATIVE_CLEANUP_HOOK) === false
+        ) {
+            add_action(self::NATIVE_CLEANUP_HOOK, [__CLASS__, 'cleanup']);
+        }
 
         // process_action() bypasses QueueRunner::run(), including its cleaner.
         // Use a worker-managed cron event, not a second AS queue runner.
@@ -49,8 +60,8 @@ class Action_Scheduler_Bridge
     {
         // Newer AS integrations can install their own independent WP-Cron
         // cleaner. Do not duplicate it, but do not trust an orphaned event.
-        return has_action('action_scheduler_run_actions_cleanup_hook') !== false
-            && wp_next_scheduled('action_scheduler_run_actions_cleanup_hook') !== false;
+        return has_action(self::NATIVE_CLEANUP_HOOK) !== false
+            && wp_next_scheduled(self::NATIVE_CLEANUP_HOOK) !== false;
     }
 
     private static function schedule_next(int $delay): void
