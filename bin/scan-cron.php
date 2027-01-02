@@ -114,7 +114,7 @@ if (!empty($payload['full_network'])) {
     }
 
     $initial_blog_id = get_current_blog_id();
-    $site_ids = is_multisite() ? get_sites(['number' => 0, 'fields' => 'ids']) : [$initial_blog_id];
+    $site_ids = is_multisite() ? get_sites(['number' => 0, 'fields' => 'ids'] + Config::RUNNABLE_SITES) : [$initial_blog_id];
     foreach ($site_ids as $local_site_id) {
         $local_site_id = (int) $local_site_id;
         $switched = $local_site_id !== get_current_blog_id();
@@ -158,7 +158,7 @@ if (!empty($payload['full_network'])) {
     }
 
     $initial_blog_id = get_current_blog_id();
-    $site_ids = get_sites(['number' => 0, 'fields' => 'ids', 'network_id' => $shared_network_id]);
+    $site_ids = get_sites(['number' => 0, 'fields' => 'ids', 'network_id' => $shared_network_id] + Config::RUNNABLE_SITES);
     foreach ($site_ids as $site_id) {
         $site = get_site((int) $site_id);
         if (!$site || (int) $site->site_id !== $shared_network_id) {
@@ -240,7 +240,7 @@ function qw_scan_full_network_jobs(int $scheduling_horizon, int $scan_timeout): 
     $current_site = get_site($initial_blog_id);
     $current_network_id = $current_site ? (int) $current_site->site_id : 0;
     $site_ids = is_multisite()
-        ? get_sites(['number' => 0, 'fields' => 'ids', 'network_id' => $current_network_id])
+        ? get_sites(['number' => 0, 'fields' => 'ids', 'network_id' => $current_network_id] + Config::RUNNABLE_SITES)
         : [$initial_blog_id];
 
     $scanned_sites = 0;

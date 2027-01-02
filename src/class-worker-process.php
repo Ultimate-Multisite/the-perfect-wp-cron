@@ -989,7 +989,7 @@ class Worker_Process
      */
     private function rescan_all_jobs(): void
     {
-        $sites = get_sites(['number' => 0, 'fields' => 'ids']);
+        $sites = get_sites(['number' => 0, 'fields' => 'ids'] + Config::RUNNABLE_SITES);
         $sovereign_sites = $this->sovereign_site_entries();
         $excluded_networks = null;
         try {
