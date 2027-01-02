@@ -1446,7 +1446,7 @@ namespace {
 
     assert_true(
         str_contains($scan_script, "defined('WU_MT_LEGACY_ISOLATED_NETWORK')")
-            && str_contains($scan_script, "get_sites(['number' => 0, 'fields' => 'ids'])")
+            && str_contains($scan_script, "get_sites(['number' => 0, 'fields' => 'ids'] + Config::RUNNABLE_SITES)")
             && str_contains($scan_script, 'qw_scan_current_site_jobs($scheduling_horizon)'),
         'Isolated scanner bootstrap must validate the routed network and enumerate every tenant-local site'
     );

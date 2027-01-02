@@ -167,7 +167,7 @@ class CLI_Commands
         $count = 0;
 
         // Scan WP Cron events across all sites
-        $sites = get_sites(['number' => 0, 'fields' => 'ids']);
+        $sites = get_sites(['number' => 0, 'fields' => 'ids'] + Config::RUNNABLE_SITES);
         foreach ($sites as $site_id) {
             switch_to_blog($site_id);
 

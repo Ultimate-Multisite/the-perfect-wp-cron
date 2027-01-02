@@ -4,6 +4,15 @@ namespace QueueWorker;
 
 class Config
 {
+    /**
+     * get_sites() filter for sites that can run jobs.
+     *
+     * WordPress stops in ms_site_check() on archived, spam and deleted sites,
+     * after `init` has fired. Their jobs can never run, but each attempt loads
+     * the site's plugins, which may then schedule more jobs.
+     */
+    public const RUNNABLE_SITES = ['archived' => 0, 'spam' => 0, 'deleted' => 0];
+
     private const DEFAULT_BYPASS_CRON_HOOKS = [
         'wp_version_check',
         'wp_update_plugins',
